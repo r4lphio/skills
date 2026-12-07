@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Mix speech, chapter music cues (voice-keyed sidechain ducked), and spotted SFX into stems + LUFS master.
+
+Cue sheet JSON format:
+{
+  "duration": 600.0,
+  "speech": "/abs/path/speech-48k.wav",
+  "target_lufs": -15.5,
+  "target_tp": -1.2,
+  "music": [
+    {"file": "/abs/track1.wav", "start": 0.0, "end": 220.0, "lufs": -21.0, "fade_in": 0.8, "fade_out": 2.0, "loop": true}
+  ],
+  "sfx": [
+    {"file": "/abs/whoosh.wav", "at": 0.35, "gain_db": -16.0, "max_dur": 0.9}
+  ]
+}
+
+Usage:
+  mix-audio --spec audio-plan.json --out-dir ./audio
+"""
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+
+def probe_lufs(path: Path):
+    r = subprocess.run(
+        ["ffmpeg", "-i", str(path), "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+        capture_output=True, text=True
+    )
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr, re.S)
+    return json.loads(m.group(0)) if m else {}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Voice-ducked multi-chapter audio mixer and LUFS master")
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--out-dir", required=True)
+    args = ap.parse_args()
+
+    spec = json.loads(Path(args.spec).read_text())
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur = float(spec["duration"])
+
+    # 1. Speech stem: 80Hz highpass + gentle 3.2kHz presence + clean -16 LUFS
+    stem_speech = out_dir / "stem_speech.wav"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-i", spec["speech"],
+        "-af", f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,highpass=f=80,equalizer=f=3200:t=q:w=1.2:g=1.4,loudnorm=I=-16:TP=-1.5:LRA=9",
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(stem_speech)
+    ], check=True)
+
+    # 2. Music stem: assemble chapter cues -> lowpass 9kHz -> sidechaincompress keyed off speech
+    stem_music = out_dir / "stem_music_ducked.wav"
+    music_cues = spec.get("music", [])
+    if music_cues:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        for c in music_cues:
+            cmd += ["-stream_loop", "-1" if c.get("loop", True) else "0", "-i", c["file"]]
+        cmd += ["-i", str(stem_speech)]
+        sc_idx = len(music_cues) + 1
+        fc = []
+        for idx, c in enumerate(music_cues, start=1):
+            seg_dur = max(0.2, float(c["end"]) - float(c["start"]))
+            ms = int(round(float(c["start"]) * 1000))
+            fi = float(c.get("fade_in", 0.8))
+            fo = float(c.get("fade_out", 2.0))
+            lufs = float(c.get("lufs", -21.0))
+            trim_start = float(c.get("offset", 0.0))
+            fc.append(
+                f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=start={trim_start:.3f}:duration={seg_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"loudnorm=I={lufs:.1f}:TP=-3:LRA=9,lowpass=f=9000,"
+                f"afade=t=in:st=0:d={fi:.3f},afade=t=out:st={max(0, seg_dur - fo):.3f}:d={fo:.3f},"
+                f"adelay={ms}|{ms}[mc{idx}]"
+            )
+        mix_in = "[0:a]" + "".join(f"[mc{i}]" for i in range(1, len(music_cues) + 1))
+        fc.append(f"{mix_in}amix=inputs={len(music_cues)+1}:normalize=0:duration=first[m_raw]")
+        fc.append(f"[{sc_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[sc]")
+        fc.append("[m_raw][sc]sidechaincompress=threshold=0.02:ratio=5.5:attack=30:release=380:makeup=1:knee=4[m_duck]")
+        cmd += ["-filter_complex", ";".join(fc), "-map", "[m_duck]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(stem_music)]
+        subprocess.run(cmd, check=True)
+    else:
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{dur:.3f}",
+            "-i", "anullsrc=r=48000:cl=stereo", "-c:a", "pcm_s16le", str(stem_music)
+        ], check=True)
+
+    # 3. SFX stem: place each spotted sound effect on exact timestamp
+    stem_sfx = out_dir / "stem_sfx.wav"
+    sfx_cues = spec.get("sfx", [])
+    if sfx_cues:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        for s in sfx_cues:
+            cmd += ["-i", s["file"]]
+        fc = []
+        for idx, s in enumerate(sfx_cues, start=1):
+            ms = int(round(max(0.0, float(s["at"])) * 1000))
+            gain = float(s.get("gain_db", -16.0))
+            max_d = float(s.get("max_dur", 2.0))
+            fc.append(
+                f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"atrim=0:{max_d:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:d=0.008,volume={gain:.1f}dB,adelay={ms}|{ms}[sx{idx}]"
+            )
+        mix_in = "[0:a]" + "".join(f"[sx{i}]" for i in range(1, len(sfx_cues) + 1))
+        fc.append(f"{mix_in}amix=inputs={len(sfx_cues)+1}:normalize=0:duration=first[sfx_out]")
+        cmd += ["-filter_complex", ";".join(fc), "-map", "[sfx_out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(stem_sfx)]
+        subprocess.run(cmd, check=True)
+    else:
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{dur:.3f}",
+            "-i", "anullsrc=r=48000:cl=stereo", "-c:a", "pcm_s16le", str(stem_sfx)
+        ], check=True)
+
+    # 4. Final mastered mix
+    master = out_dir / "master-mix.wav"
+    target_i = float(spec.get("target_lufs", -15.5))
+    target_tp = float(spec.get("target_tp", -1.2))
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error",
+        "-i", str(stem_speech), "-i", str(stem_music), "-i", str(stem_sfx),
+        "-filter_complex", f"[0:a][1:a][2:a]amix=inputs=3:normalize=0:duration=first,loudnorm=I={target_i}:TP={target_tp}:LRA=9[out]",
+        "-map", "[out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(master)
+    ], check=True)
+
+    stats = probe_lufs(master)
+    print(json.dumps({
+        "master": str(master),
+        "stems": [str(stem_speech), str(stem_music), str(stem_sfx)],
+        "integrated_lufs": stats.get("input_i"),
+        "true_peak_dbtp": stats.get("input_tp"),
+        "lra_lu": stats.get("input_lra"),
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

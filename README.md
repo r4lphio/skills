@@ -42,6 +42,21 @@ The skills assume this stack and do not try to cover others:
 The DNS steps work with deSEC, Vercel DNS, or any DNS host where you add the
 records by hand.
 
+## Video editing
+
+Give an agent a video folder and `video-edit` runs the post-production stages
+in order: A-cut (Picture Lock), animated motion plates, royalty-free music
+scoring with sidechain ducking, and word-synced SFX, then composites the
+result with NVENC and an optional editable Kdenlive project:
+
+| Skill | What it does |
+| --- | --- |
+| `video-edit` | Orchestrates the four stages in dependency order, composites modular alpha plates with RTX NVENC (`scripts/composite-edit`), and optionally writes an editable `.kdenlive` timeline. |
+| `video-a-cut` | Builds the locked narrative spine (`acut.json`, clean A-cut, 48 kHz speech WAV, remapped `words.json`) with waveform snapping, J/L cuts, motivated zooms, and privacy blurs. |
+| `video-motion-plates` | Spots beats, checks frame safe zones, and renders animated motion plates using Remotion (modular ProRes 4444 alpha plates for long videos) or HyperFrames (HTML + GSAP for short clips). |
+| `video-music` | Sources YouTube-safe royalty-free music through a zero-lock-in waterfall (local folders / YouTube Audio Library, Openverse CC0/CC-BY API, optional paid providers) and mixes voice-keyed sidechain-ducked stems (`scripts/fetch-audio`, `scripts/mix-audio`). |
+| `video-sfx` | Spots and sources real CC0 foley SFX (`wyzowl/sfx-kit`, Openverse CC0, local packs) synced to motion keyframes and masters final loudness (`-15.5 LUFS`, `-1.2 dBTP`). |
+
 ## Review
 
 | Skill | What it does |
