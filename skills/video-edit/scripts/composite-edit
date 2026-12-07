@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Composite modular alpha motion plates + mixed audio over a locked A-cut via FFmpeg NVENC,
+and optionally write an editable multi-track Kdenlive (.kdenlive) MLT project.
+
+Manifest JSON format:
+{
+  "title": "Episode Title",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "duration": 600.7,
+  "acut_video": "/abs/path/acut.mp4",
+  "master_audio": "/abs/path/audio/master-mix.wav",
+  "stems": {
+    "speech": "/abs/path/audio/stem_speech.wav",
+    "music": "/abs/path/audio/stem_music_ducked.wav",
+    "sfx": "/abs/path/audio/stem_sfx.wav"
+  },
+  "plates": [
+    {"id": "p1", "file": "/abs/plates/P1.mov", "start": 0.4, "duration": 6.4}
+  ]
+}
+
+Usage:
+  composite-edit --manifest composite.json --out final.mp4 [--mode proxy|master] [--kdenlive out.kdenlive]
+"""
+import argparse
+import json
+import subprocess
+import time
+from pathlib import Path
+
+
+def write_kdenlive(manifest: dict, kdenlive_path: Path):
+    fps = int(manifest.get("fps", 30))
+    w = int(manifest.get("width", 1920))
+    h = int(manifest.get("height", 1080))
+    total_frames = int(round(float(manifest["duration"]) * fps))
+    plates = sorted(manifest.get("plates", []), key=lambda p: float(p["start"]))
+    stems = manifest.get("stems", {})
+
+    producers = [
+        f'  <producer id="v_acut" in="0" out="{total_frames-1}"><property name="resource">{manifest["acut_video"]}</property><property name="audio_index">-1</property></producer>'
+    ]
+    for i, p in enumerate(plates):
+        pf = max(1, int(round(float(p["duration"]) * fps)))
+        producers.append(
+            f'  <producer id="plate_{i}" in="0" out="{pf-1}"><property name="resource">{p["file"]}</property><property name="audio_index">-1</property></producer>'
+        )
+
+    audio_tracks = []
+    for k in ("speech", "music", "sfx"):
+        if stems.get(k):
+            producers.append(f'  <producer id="a_{k}" in="0" out="{total_frames-1}"><property name="resource">{stems[k]}</property></producer>')
+            audio_tracks.append(k)
+
+    # Build V2 playlist with frame-accurate blanks
+    v2_entries = []
+    cursor = 0
+    for i, p in enumerate(plates):
+        sf = int(round(float(p["start"]) * fps))
+        pf = max(1, int(round(float(p["duration"]) * fps)))
+        if sf > cursor:
+            v2_entries.append(f'    <blank length="{sf - cursor}"/>')
+            cursor = sf
+        v2_entries.append(f'    <entry producer="plate_{i}" in="0" out="{pf-1}"/>')
+        cursor += pf
+
+    a_playlists = "\n".join(
+        f'  <playlist id="track_a_{k}"><entry producer="a_{k}" in="0" out="{total_frames-1}"/></playlist>'
+        for k in audio_tracks
+    )
+    a_tracks_xml = "\n".join(f'    <track producer="track_a_{k}" hide="video"/>' for k in audio_tracks)
+    a_mix_xml = "\n".join(
+        f'    <transition id="tr_a_{idx}"><property name="a_track">0</property><property name="b_track">{idx+2}</property><property name="mlt_service">mix</property><property name="always_active">1</property><property name="sum">1</property></transition>'
+        for idx in range(len(audio_tracks))
+    )
+
+    xml = f'''<?xml version="1.0" encoding="utf-8"?>
+<mlt LC_NUMERIC="C" version="7.42.0" title="{manifest.get("title", "Video Edit")}">
+  <profile description="{w}x{h} {fps}fps" width="{w}" height="{h}" progressive="1" sample_aspect_num="1" sample_aspect_den="1" display_aspect_num="16" display_aspect_den="9" frame_rate_num="{fps}" frame_rate_den="1" colorspace="709"/>
+{chr(10).join(producers)}
+
+  <playlist id="track_v1"><entry producer="v_acut" in="0" out="{total_frames-1}"/></playlist>
+  <playlist id="track_v2">
+{chr(10).join(v2_entries)}
+  </playlist>
+{a_playlists}
+
+  <tractor id="main_tractor" in="0" out="{total_frames-1}">
+    <track producer="track_v1"/>
+    <track producer="track_v2"/>
+{a_tracks_xml}
+    <transition id="tr_v"><property name="a_track">0</property><property name="b_track">1</property><property name="mlt_service">qtblend</property><property name="compositing">0</property><property name="always_active">1</property></transition>
+{a_mix_xml}
+  </tractor>
+</mlt>
+'''
+    kdenlive_path.parent.mkdir(parents=True, exist_ok=True)
+    kdenlive_path.write_text(xml)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="NVENC modular motion-plate compositor + optional Kdenlive generator")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--mode", choices=["proxy", "master"], default="proxy")
+    ap.add_argument("--kdenlive", default=None)
+    args = ap.parse_args()
+
+    manifest = json.loads(Path(args.manifest).read_text())
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    plates = sorted(manifest.get("plates", []), key=lambda p: float(p["start"]))
+
+    t0 = time.time()
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", manifest["acut_video"], "-i", manifest["master_audio"]]
+    for p in plates:
+        cmd += ["-i", p["file"]]
+
+    w = int(manifest.get("width", 1920))
+    h = int(manifest.get("height", 1080))
+    fc = []
+    cur = "[0:v]"
+    for idx, p in enumerate(plates, start=2):
+        t_in = float(p["start"])
+        t_out = t_in + float(p["duration"])
+        fc.append(f"[{idx}:v]scale={w}:{h}:flags=lanczos,setpts=PTS+{t_in:.3f}/TB[p{idx}]")
+        nxt = f"[v{idx}]"
+        fc.append(f"{cur}[p{idx}]overlay=0:0:enable='between(t,{t_in:.3f},{t_out:.3f})':eof_action=pass{nxt}")
+        cur = nxt
+
+    if args.mode == "master":
+        venc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
+    else:
+        venc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
+
+    if fc:
+        cmd += ["-filter_complex", ";".join(fc), "-map", cur, "-map", "1:a"]
+    else:
+        cmd += ["-map", "0:v", "-map", "1:a"]
+
+    cmd += [*venc, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out)]
+    subprocess.run(cmd, check=True)
+    dt = time.time() - t0
+
+    if args.kdenlive:
+        write_kdenlive(manifest, Path(args.kdenlive))
+
+    print(json.dumps({
+        "output": str(out),
+        "mode": args.mode,
+        "plates": len(plates),
+        "render_secs": round(dt, 1),
+        "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        "kdenlive": args.kdenlive,
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

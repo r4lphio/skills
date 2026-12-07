@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Zero-lock-in royalty-free audio fetcher for video-music and video-sfx skills.
+
+Waterfall:
+  1. local    : Search local folders (YouTube Audio Library, personal packs)
+  2. sfx-kit  : Search/cache CC0 video-editing SFX from github.com/wyzowl/sfx-kit
+  3. openverse: Search Openverse API strictly filtered to commercial-safe CC0 / CC-BY
+  4. epidemic : Optional paid Epidemic Sound MCP (falls back cleanly if FORBIDDEN)
+
+Usage:
+  fetch-audio search --kind sfx|music --query "soft whoosh" [--source auto|local|sfx-kit|openverse|epidemic] [--limit 6]
+  fetch-audio download --source openverse|sfx-kit|local|epidemic --id <id_or_url> --out <path> [--credits <credits.json>]
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "video-edit-audio"
+UA = "r4lphio-video-skills/1.0 (+https://github.com/r4lphio/skills)"
+
+
+def http_json(url: str, headers: dict | None = None, data: bytes | None = None):
+    h = {"User-Agent": UA}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return resp.headers, json.loads(resp.read().decode("utf-8"))
+
+
+def download_file(url: str, dest: Path):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "curl", "-fsSL",
+            "--connect-timeout", "10",
+            "--speed-time", "15", "--speed-limit", "5000",
+            "--max-time", "150",
+            "-A", UA, "-o", str(dest), url,
+        ],
+        check=True,
+    )
+
+
+def record_credit(credits_path: Path | None, entry: dict):
+    if not credits_path:
+        return
+    credits_path.parent.mkdir(parents=True, exist_ok=True)
+    items = json.loads(credits_path.read_text()) if credits_path.exists() else []
+    items = [x for x in items if x.get("file") != entry.get("file")]
+    items.append(entry)
+    credits_path.write_text(json.dumps(items, indent=2) + "\n")
+
+
+# ---- Provider 1: Local folders ----
+def search_local(kind: str, query: str, local_dirs: list[Path], limit: int):
+    terms = [t.lower() for t in query.split() if t.strip()]
+    hits = []
+    exts = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+    for root in local_dirs:
+        if not root.exists():
+            continue
+        for p in root.rglob("*"):
+            if p.suffix.lower() not in exts:
+                continue
+            hay = str(p).lower()
+            score = sum(1 for t in terms if t in hay)
+            if score > 0 or not terms:
+                hits.append({
+                    "source": "local",
+                    "id": str(p),
+                    "title": p.stem,
+                    "license": "local-owned",
+                    "attribution": "",
+                    "url": str(p),
+                    "score": score,
+                })
+    hits.sort(key=lambda x: (-x["score"], x["title"]))
+    return hits[:limit]
+
+
+# ---- Provider 2: wyzowl/sfx-kit (CC0 1.0 Public Domain on GitHub) ----
+def load_sfx_kit_index():
+    idx_file = CACHE_DIR / "wyzowl-sfx-kit-sounds.json"
+    if not idx_file.exists():
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        download_file("https://raw.githubusercontent.com/wyzowl/sfx-kit/main/sounds.json", idx_file)
+    return json.loads(idx_file.read_text())
+
+
+def search_sfx_kit(query: str, limit: int, max_ms: int | None):
+    data = load_sfx_kit_index()
+    entries = data if isinstance(data, list) else data.get("sounds", [])
+    terms = [t.lower() for t in query.split() if t.strip()]
+    hits = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path") or item.get("file") or ""
+        name = item.get("name") or item.get("title") or Path(path).stem
+        tags = item.get("tags", [])
+        cat = item.get("category", "")
+        desc = item.get("description", "")
+        dur_ms = int(round(float(item.get("duration", 0)) * 1000)) if item.get("duration", 0) < 60 else int(item.get("duration_ms", 0))
+        if max_ms and dur_ms and dur_ms > max_ms:
+            continue
+        hay = " ".join([name, cat, desc, path] + [str(t) for t in tags]).lower()
+        score = sum(2 if t in name.lower() or t in cat.lower() else 1 for t in terms if t in hay)
+        if score > 0:
+            raw_path = path if path.startswith("sounds/") else f"sounds/{path.lstrip('/')}"
+            url = "https://raw.githubusercontent.com/wyzowl/sfx-kit/main/" + urllib.parse.quote(raw_path)
+            hits.append({
+                "source": "sfx-kit",
+                "id": raw_path,
+                "title": name,
+                "category": cat,
+                "duration_ms": dur_ms,
+                "license": "CC0-1.0",
+                "attribution": "",
+                "url": url,
+                "score": score,
+            })
+    hits.sort(key=lambda x: (-x["score"], x.get("duration_ms", 999999)))
+    return hits[:limit]
+
+
+# ---- Provider 3: Openverse Audio API (CC0 + CC-BY commercial-safe, zero API key) ----
+def search_openverse(kind: str, query: str, limit: int, min_ms: int | None, max_ms: int | None, cc0_only: bool):
+    lic = "cc0" if cc0_only else "cc0,by"
+    params = urllib.parse.urlencode({"q": query, "license": lic, "page_size": min(20, max(limit * 3, 10))})
+    _, data = http_json(f"https://api.openverse.org/v1/audio/?{params}")
+    hits = []
+    for it in data.get("results", []):
+        dur = it.get("duration") or 0
+        if min_ms and dur and dur < min_ms:
+            continue
+        if max_ms and dur and dur > max_ms:
+            continue
+        lic_code = (it.get("license") or "").lower()
+        if lic_code not in ("cc0", "by"):
+            continue
+        creator = it.get("creator") or "Unknown"
+        title = it.get("title") or "Untitled"
+        attr = "" if lic_code == "cc0" else f'"{title}" by {creator} ({it.get("foreign_landing_url") or it.get("url")}) licensed under CC BY {it.get("license_version", "4.0")}'
+        hits.append({
+            "source": "openverse",
+            "id": it.get("id"),
+            "title": title,
+            "creator": creator,
+            "duration_ms": dur,
+            "license": f"CC-{lic_code.upper()}" if lic_code == "by" else "CC0-1.0",
+            "attribution": attr,
+            "url": it.get("url"),
+            "landing_url": it.get("foreign_landing_url"),
+        })
+    return hits[:limit]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Provider-agnostic royalty-free audio fetcher")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("search")
+    sp.add_argument("--kind", choices=["music", "sfx"], required=True)
+    sp.add_argument("--query", required=True)
+    sp.add_argument("--source", choices=["auto", "local", "sfx-kit", "openverse"], default="auto")
+    sp.add_argument("--local-dir", action="append", default=[])
+    sp.add_argument("--min-ms", type=int, default=None)
+    sp.add_argument("--max-ms", type=int, default=None)
+    sp.add_argument("--cc0-only", action="store_true")
+    sp.add_argument("--limit", type=int, default=6)
+
+    dp = sub.add_parser("download")
+    dp.add_argument("--source", choices=["local", "sfx-kit", "openverse"], required=True)
+    dp.add_argument("--url", required=True, help="Direct audio URL or local file path from search output")
+    dp.add_argument("--title", default="")
+    dp.add_argument("--license", default="CC0-1.0")
+    dp.add_argument("--attribution", default="")
+    dp.add_argument("--out", required=True, help="Destination file path (converted to 48kHz stereo WAV if ending in .wav)")
+    dp.add_argument("--credits", default=None, help="Path to audio/credits.json ledger")
+
+    args = ap.parse_args()
+
+    if args.cmd == "search":
+        results = []
+        if args.source in ("auto", "local") and args.local_dir:
+            results += search_local(args.kind, args.query, [Path(d) for d in args.local_dir], args.limit)
+        if args.source in ("auto", "sfx-kit") and args.kind == "sfx":
+            try:
+                results += search_sfx_kit(args.query, args.limit, args.max_ms)
+            except Exception as e:
+                print(f"[warn] sfx-kit search failed: {e}", file=sys.stderr)
+        if args.source in ("auto", "openverse") and len(results) < args.limit:
+            try:
+                results += search_openverse(
+                    args.kind, args.query, args.limit, args.min_ms, args.max_ms, args.cc0_only
+                )
+            except Exception as e:
+                print(f"[warn] openverse search failed: {e}", file=sys.stderr)
+        print(json.dumps(results[: max(args.limit, 10)], indent=2))
+        return
+
+    if args.cmd == "download":
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        raw_tmp = out.with_suffix(".raw_dl")
+        if args.source == "local":
+            shutil.copy2(args.url, raw_tmp)
+        else:
+            download_file(args.url, raw_tmp)
+
+        if out.suffix.lower() == ".wav":
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-i", str(raw_tmp),
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out)
+            ], check=True)
+            raw_tmp.unlink(missing_ok=True)
+        else:
+            raw_tmp.replace(out)
+
+        record_credit(Path(args.credits) if args.credits else None, {
+            "file": str(out),
+            "source": args.source,
+            "title": args.title or out.stem,
+            "url": args.url,
+            "license": args.license,
+            "attribution": args.attribution,
+        })
+        print(json.dumps({"saved": str(out), "bytes": out.stat().st_size, "license": args.license}))
+
+
+if __name__ == "__main__":
+    main()
