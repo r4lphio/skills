@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Composite modular alpha motion plates + mixed audio over a locked A-cut via FFmpeg NVENC,
-and optionally write an editable multi-track Kdenlive (.kdenlive) MLT project.
+"""Composite optional 3D B-roll cutaways, modular alpha motion plates, and mixed audio
+over a locked A-cut via FFmpeg NVENC, and optionally write an editable multi-track
+Kdenlive (.kdenlive) MLT project.
 
 Manifest JSON format:
 {
@@ -16,6 +17,9 @@ Manifest JSON format:
     "music": "/abs/path/audio/stem_music_ducked.wav",
     "sfx": "/abs/path/audio/stem_sfx.wav"
   },
+  "broll": [
+    {"id": "b1", "file": "/abs/broll/b1/b1.mp4", "start": 12.0, "duration": 4.5, "fade_in": 0.2, "fade_out": 0.2}
+  ],
   "plates": [
     {"id": "p1", "file": "/abs/plates/P1.mov", "start": 0.4, "duration": 6.4}
   ]
@@ -29,6 +33,31 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from xml.sax.saxutils import escape
+
+
+def _build_playlist_entries(clips: list[dict], prefix: str, fps: int) -> tuple[list[str], list[str]]:
+    producers = []
+    entries = []
+    cursor = 0
+    for i, c in enumerate(clips):
+        sf = max(0, int(round(float(c["start"]) * fps)))
+        pf = max(1, int(round(float(c["duration"]) * fps)))
+        producers.append(
+            f'  <producer id="{prefix}_{i}" in="0" out="{pf-1}">'
+            f'<property name="resource">{escape(str(c["file"]))}</property>'
+            f'<property name="audio_index">-1</property></producer>'
+        )
+        trim_in = 0
+        if sf > cursor:
+            entries.append(f'    <blank length="{sf - cursor}"/>')
+            cursor = sf
+        elif sf < cursor:
+            trim_in = cursor - sf
+        if trim_in < pf:
+            entries.append(f'    <entry producer="{prefix}_{i}" in="{trim_in}" out="{pf-1}"/>')
+            cursor += pf - trim_in
+    return producers, entries
 
 
 def write_kdenlive(manifest: dict, kdenlive_path: Path):
@@ -36,62 +65,73 @@ def write_kdenlive(manifest: dict, kdenlive_path: Path):
     w = int(manifest.get("width", 1920))
     h = int(manifest.get("height", 1080))
     total_frames = int(round(float(manifest["duration"]) * fps))
+    broll = sorted(manifest.get("broll", []), key=lambda c: float(c["start"]))
     plates = sorted(manifest.get("plates", []), key=lambda p: float(p["start"]))
     stems = manifest.get("stems", {})
 
     producers = [
-        f'  <producer id="v_acut" in="0" out="{total_frames-1}"><property name="resource">{manifest["acut_video"]}</property><property name="audio_index">-1</property></producer>'
+        f'  <producer id="v_acut" in="0" out="{total_frames-1}">'
+        f'<property name="resource">{escape(str(manifest["acut_video"]))}</property>'
+        f'<property name="audio_index">-1</property></producer>'
     ]
-    for i, p in enumerate(plates):
-        pf = max(1, int(round(float(p["duration"]) * fps)))
-        producers.append(
-            f'  <producer id="plate_{i}" in="0" out="{pf-1}"><property name="resource">{p["file"]}</property><property name="audio_index">-1</property></producer>'
+
+    video_playlists = [
+        f'  <playlist id="track_v1"><entry producer="v_acut" in="0" out="{total_frames-1}"/></playlist>'
+    ]
+    video_track_ids = ["track_v1"]
+
+    if broll:
+        b_prods, b_entries = _build_playlist_entries(broll, "broll", fps)
+        producers.extend(b_prods)
+        video_playlists.append(
+            "  <playlist id=\"track_v2_broll\">\n" + "\n".join(b_entries) + "\n  </playlist>"
         )
+        video_track_ids.append("track_v2_broll")
+
+    p_prods, p_entries = _build_playlist_entries(plates, "plate", fps)
+    producers.extend(p_prods)
+    video_playlists.append(
+        "  <playlist id=\"track_v2\">\n" + "\n".join(p_entries) + "\n  </playlist>"
+    )
+    video_track_ids.append("track_v2")
 
     audio_tracks = []
     for k in ("speech", "music", "sfx"):
         if stems.get(k):
-            producers.append(f'  <producer id="a_{k}" in="0" out="{total_frames-1}"><property name="resource">{stems[k]}</property></producer>')
+            producers.append(
+                f'  <producer id="a_{k}" in="0" out="{total_frames-1}">'
+                f'<property name="resource">{escape(str(stems[k]))}</property></producer>'
+            )
             audio_tracks.append(k)
-
-    # Build V2 playlist with frame-accurate blanks
-    v2_entries = []
-    cursor = 0
-    for i, p in enumerate(plates):
-        sf = int(round(float(p["start"]) * fps))
-        pf = max(1, int(round(float(p["duration"]) * fps)))
-        if sf > cursor:
-            v2_entries.append(f'    <blank length="{sf - cursor}"/>')
-            cursor = sf
-        v2_entries.append(f'    <entry producer="plate_{i}" in="0" out="{pf-1}"/>')
-        cursor += pf
 
     a_playlists = "\n".join(
         f'  <playlist id="track_a_{k}"><entry producer="a_{k}" in="0" out="{total_frames-1}"/></playlist>'
         for k in audio_tracks
     )
+    v_tracks_xml = "\n".join(f'    <track producer="{tid}"/>' for tid in video_track_ids)
     a_tracks_xml = "\n".join(f'    <track producer="track_a_{k}" hide="video"/>' for k in audio_tracks)
+    v_blend_xml = "\n".join(
+        f'    <transition id="tr_v_{idx}"><property name="a_track">0</property><property name="b_track">{idx}</property><property name="mlt_service">qtblend</property><property name="compositing">0</property><property name="always_active">1</property></transition>'
+        for idx in range(1, len(video_track_ids))
+    )
+    a_offset = len(video_track_ids)
     a_mix_xml = "\n".join(
-        f'    <transition id="tr_a_{idx}"><property name="a_track">0</property><property name="b_track">{idx+2}</property><property name="mlt_service">mix</property><property name="always_active">1</property><property name="sum">1</property></transition>'
+        f'    <transition id="tr_a_{idx}"><property name="a_track">0</property><property name="b_track">{idx + a_offset}</property><property name="mlt_service">mix</property><property name="always_active">1</property><property name="sum">1</property></transition>'
         for idx in range(len(audio_tracks))
     )
 
     xml = f'''<?xml version="1.0" encoding="utf-8"?>
-<mlt LC_NUMERIC="C" version="7.42.0" title="{manifest.get("title", "Video Edit")}">
+<mlt LC_NUMERIC="C" version="7.42.0" title="{escape(str(manifest.get("title", "Video Edit")))}">
   <profile description="{w}x{h} {fps}fps" width="{w}" height="{h}" progressive="1" sample_aspect_num="1" sample_aspect_den="1" display_aspect_num="16" display_aspect_den="9" frame_rate_num="{fps}" frame_rate_den="1" colorspace="709"/>
 {chr(10).join(producers)}
 
-  <playlist id="track_v1"><entry producer="v_acut" in="0" out="{total_frames-1}"/></playlist>
-  <playlist id="track_v2">
-{chr(10).join(v2_entries)}
-  </playlist>
+{chr(10).join(video_playlists)}
 {a_playlists}
 
   <tractor id="main_tractor" in="0" out="{total_frames-1}">
-    <track producer="track_v1"/>
-    <track producer="track_v2"/>
+{v_tracks_xml}
 {a_tracks_xml}
-    <transition id="tr_v"><property name="a_track">0</property><property name="b_track">1</property><property name="mlt_service">qtblend</property><property name="compositing">0</property><property name="always_active">1</property></transition>
+{v_blend_xml}
 {a_mix_xml}
   </tractor>
 </mlt>
@@ -100,8 +140,27 @@ def write_kdenlive(manifest: dict, kdenlive_path: Path):
     kdenlive_path.write_text(xml)
 
 
+def _clip_filter(idx: int, clip: dict, w: int, h: int, tag: str) -> tuple[str, float, float]:
+    t_in = float(clip["start"])
+    dur = float(clip["duration"])
+    t_out = t_in + dur
+    fade_in = max(0.0, float(clip.get("fade_in", 0.0)))
+    fade_out = max(0.0, float(clip.get("fade_out", 0.0)))
+
+    chain = [f"scale={w}:{h}:flags=lanczos", "setpts=PTS-STARTPTS"]
+    if fade_in > 0.0 or fade_out > 0.0:
+        chain.append("format=yuva444p")
+        if fade_in > 0.0:
+            chain.append(f"fade=t=in:st=0:d={fade_in:.3f}:alpha=1")
+        if fade_out > 0.0:
+            st_out = max(0.0, dur - fade_out)
+            chain.append(f"fade=t=out:st={st_out:.3f}:d={fade_out:.3f}:alpha=1")
+    chain.append(f"setpts=PTS+{t_in:.3f}/TB")
+    return f"[{idx}:v]{','.join(chain)}[{tag}]", t_in, t_out
+
+
 def main():
-    ap = argparse.ArgumentParser(description="NVENC modular motion-plate compositor + optional Kdenlive generator")
+    ap = argparse.ArgumentParser(description="NVENC modular B-roll & motion-plate compositor + optional Kdenlive generator")
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--mode", choices=["proxy", "master"], default="proxy")
@@ -111,23 +170,25 @@ def main():
     manifest = json.loads(Path(args.manifest).read_text())
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    broll = sorted(manifest.get("broll", []), key=lambda c: float(c["start"]))
     plates = sorted(manifest.get("plates", []), key=lambda p: float(p["start"]))
 
     t0 = time.time()
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", manifest["acut_video"], "-i", manifest["master_audio"]]
-    for p in plates:
-        cmd += ["-i", p["file"]]
+    layered_clips = [("b", c) for c in broll] + [("p", p) for p in plates]
+    for _, clip in layered_clips:
+        cmd += ["-i", clip["file"]]
 
     w = int(manifest.get("width", 1920))
     h = int(manifest.get("height", 1080))
     fc = []
     cur = "[0:v]"
-    for idx, p in enumerate(plates, start=2):
-        t_in = float(p["start"])
-        t_out = t_in + float(p["duration"])
-        fc.append(f"[{idx}:v]scale={w}:{h}:flags=lanczos,setpts=PTS+{t_in:.3f}/TB[p{idx}]")
+    for idx, (kind, clip) in enumerate(layered_clips, start=2):
+        tag = f"{kind}{idx}"
+        filt, t_in, t_out = _clip_filter(idx, clip, w, h, tag)
+        fc.append(filt)
         nxt = f"[v{idx}]"
-        fc.append(f"{cur}[p{idx}]overlay=0:0:enable='between(t,{t_in:.3f},{t_out:.3f})':eof_action=pass{nxt}")
+        fc.append(f"{cur}[{tag}]overlay=0:0:enable='between(t,{t_in:.3f},{t_out:.3f})':eof_action=pass{nxt}")
         cur = nxt
 
     if args.mode == "master":
@@ -150,6 +211,7 @@ def main():
     print(json.dumps({
         "output": str(out),
         "mode": args.mode,
+        "broll": len(broll),
         "plates": len(plates),
         "render_secs": round(dt, 1),
         "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
