@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Zero-lock-in CC0 3D asset fetcher for video-3d-broll using the public Poly Haven API.
+
+Searches and downloads CC0 HDRIs, 3D models (.blend / .gltf), and PBR textures without
+an API key, caching indexes locally and logging credits to broll/credits.json.
+
+Usage:
+  fetch-polyhaven search --kind hdri|model|texture --query "studio soft" [--limit 6]
+  fetch-polyhaven download --kind hdri|model|texture --id studio_small_09 [--res 2k] [--format auto|hdr|exr|blend|gltf] --out broll/assets [--credits broll/credits.json]
+"""
+import argparse
+import json
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "video-edit-blender"
+UA = "r4lphio-video-skills/1.0 (+https://github.com/r4lphio/skills)"
+KIND_MAP = {"hdri": "hdris", "model": "models", "texture": "textures"}
+INDEX_TTL_SECS = 7 * 86400
+
+
+def http_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def download_file(url: str, dest: Path):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    subprocess.run(
+        [
+            "curl", "-fsSL",
+            "--connect-timeout", "10",
+            "--speed-time", "15", "--speed-limit", "5000",
+            "--max-time", "180",
+            "-A", UA, "-o", str(dest), url,
+        ],
+        check=True,
+    )
+
+
+def record_credit(credits_path: Path | None, entry: dict):
+    if not credits_path:
+        return
+    credits_path.parent.mkdir(parents=True, exist_ok=True)
+    items = json.loads(credits_path.read_text()) if credits_path.exists() else []
+    items = [x for x in items if x.get("file") != entry.get("file")]
+    items.append(entry)
+    credits_path.write_text(json.dumps(items, indent=2) + "\n")
+
+
+def load_index(kind: str) -> dict:
+    api_type = KIND_MAP[kind]
+    idx_file = CACHE_DIR / f"polyhaven-{api_type}.json"
+    if idx_file.exists() and (time.time() - idx_file.stat().st_mtime) < INDEX_TTL_SECS:
+        return json.loads(idx_file.read_text())
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    data = http_json(f"https://api.polyhaven.com/assets?t={api_type}")
+    idx_file.write_text(json.dumps(data))
+    return data
+
+
+def search_assets(kind: str, query: str, limit: int) -> list[dict]:
+    data = load_index(kind)
+    terms = [t.lower() for t in query.split() if t.strip()]
+    hits = []
+    for asset_id, meta in data.items():
+        if not isinstance(meta, dict):
+            continue
+        name = str(meta.get("name", asset_id))
+        cats = [str(c) for c in meta.get("categories", [])]
+        tags = [str(t) for t in meta.get("tags", [])]
+        hay = " ".join([asset_id, name, *cats, *tags]).lower()
+        score = sum(
+            3 if t in asset_id.lower() or t in name.lower() else (2 if any(t in c.lower() for c in cats) else 1)
+            for t in terms if t in hay
+        )
+        if score > 0 or not terms:
+            hits.append({
+                "source": "polyhaven",
+                "kind": kind,
+                "id": asset_id,
+                "name": name,
+                "categories": cats,
+                "tags": tags[:8],
+                "downloads": meta.get("download_count", 0),
+                "license": "CC0-1.0",
+                "url": f"https://polyhaven.com/a/{asset_id}",
+                "score": score,
+            })
+    hits.sort(key=lambda x: (-x["score"], -x["downloads"]))
+    return hits[:limit]
+
+
+def pick_res(res_map: dict, wanted: str) -> str:
+    if wanted in res_map:
+        return wanted
+    for fallback in ("2k", "1k", "4k", "8k"):
+        if fallback in res_map:
+            return fallback
+    return next(iter(res_map.keys()))
+
+
+def download_asset(kind: str, asset_id: str, res: str, fmt: str, out_root: Path, credits: Path | None) -> dict:
+    files = http_json(f"https://api.polyhaven.com/files/{asset_id}")
+    dest_dir = out_root / asset_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved_includes = []
+
+    if kind == "hdri":
+        hdri_map = files.get("hdri") or {}
+        if not hdri_map:
+            raise SystemExit(f"No HDRI files found for asset '{asset_id}'")
+        chosen_res = pick_res(hdri_map, res)
+        fmt_map = hdri_map[chosen_res]
+        chosen_fmt = fmt if (fmt != "auto" and fmt in fmt_map) else ("hdr" if "hdr" in fmt_map else next(iter(fmt_map.keys())))
+        entry = fmt_map[chosen_fmt]
+        main_dest = dest_dir / f"{asset_id}_{chosen_res}.{chosen_fmt}"
+        download_file(entry["url"], main_dest)
+    else:
+        preferred = [fmt] if fmt != "auto" else ["blend", "gltf"]
+        top_key = next((k for k in preferred if k in files), None)
+        if not top_key:
+            raise SystemExit(f"Asset '{asset_id}' has none of formats {preferred}; available: {list(files.keys())}")
+        res_map = files[top_key]
+        chosen_res = pick_res(res_map, res)
+        fmt_map = res_map[chosen_res]
+        inner_key = next(iter(fmt_map.keys()))
+        entry = fmt_map[inner_key]
+        filename = Path(entry["url"]).name
+        main_dest = dest_dir / filename
+        download_file(entry["url"], main_dest)
+        for rel_path, inc in (entry.get("include") or {}).items():
+            inc_dest = (dest_dir / rel_path).resolve()
+            if not str(inc_dest).startswith(str(dest_dir.resolve())):
+                raise SystemExit(f"Refusing unsafe relative include path: {rel_path}")
+            download_file(inc["url"], inc_dest)
+            saved_includes.append(str(inc_dest))
+
+    record_credit(credits, {
+        "file": str(main_dest),
+        "source": "polyhaven",
+        "kind": kind,
+        "id": asset_id,
+        "title": asset_id,
+        "url": f"https://polyhaven.com/a/{asset_id}",
+        "license": "CC0-1.0",
+        "attribution": "",
+    })
+    return {
+        "file": str(main_dest),
+        "includes": len(saved_includes),
+        "resolution": chosen_res,
+        "license": "CC0-1.0",
+        "url": f"https://polyhaven.com/a/{asset_id}",
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Poly Haven CC0 asset fetcher for Blender 3D B-roll")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("search")
+    sp.add_argument("--kind", choices=["hdri", "model", "texture"], required=True)
+    sp.add_argument("--query", default="")
+    sp.add_argument("--limit", type=int, default=6)
+
+    dp = sub.add_parser("download")
+    dp.add_argument("--kind", choices=["hdri", "model", "texture"], required=True)
+    dp.add_argument("--id", required=True, help="Poly Haven asset ID from search output")
+    dp.add_argument("--res", default="2k", help="Target resolution (1k, 2k, 4k)")
+    dp.add_argument("--format", choices=["auto", "hdr", "exr", "blend", "gltf"], default="auto")
+    dp.add_argument("--out", required=True, help="Output folder (asset is placed in <out>/<id>/)")
+    dp.add_argument("--credits", default=None, help="Path to broll/credits.json ledger")
+
+    args = ap.parse_args()
+    if args.cmd == "search":
+        print(json.dumps(search_assets(args.kind, args.query, args.limit), indent=2))
+    elif args.cmd == "download":
+        res = download_asset(
+            args.kind, args.id, args.res, args.format,
+            Path(args.out).resolve(),
+            Path(args.credits).resolve() if args.credits else None,
+        )
+        print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()

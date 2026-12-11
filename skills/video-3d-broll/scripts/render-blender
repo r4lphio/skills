@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Headless Blender 3D B-roll preview and render runner.
+
+Runs a Blender Python scene script headlessly (`blender --background --factory-startup`),
+configures Cycles OptiX/CUDA GPU (or EEVEE fallback) and AgX color management, saves
+the editable `scene.blend`, and either:
+  - `--mode preview`: renders 5 evenly spaced keyframes at half-res and stitches a
+    labeled `contact-sheet.jpg` for visual inspection.
+  - `--mode render` : renders the full PNG frame sequence and encodes a composite-ready
+    video (`prores_ks` ProRes 4444 `.mov` when `--alpha`, H.264/ProRes 422 when opaque).
+
+Usage:
+  render-blender --script broll/b1/scene.py --out-dir broll/b1 --mode preview --fps 30 --duration 4.5
+  render-blender --script broll/b1/scene.py --out-dir broll/b1 --mode render --fps 30 --duration 4.5 [--alpha]
+"""
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DRIVER_CODE = r'''
+import json
+import math
+import os
+import runpy
+import sys
+from pathlib import Path
+
+import addon_utils
+import bpy
+
+cfg = json.loads(os.environ["R4LPHIO_BLENDER_CFG"])
+script_path = cfg["script"]
+extra_args = cfg.get("extra_args", [])
+
+sys.argv = [script_path, *extra_args]
+runpy.run_path(script_path, run_name="__main__")
+
+scene = bpy.context.scene
+if scene.camera is None:
+    cams = [o for o in scene.objects if o.type == "CAMERA"]
+    if cams:
+        scene.camera = cams[0]
+    else:
+        raise RuntimeError("No camera found in scene after running scene.py")
+
+fps = int(cfg["fps"])
+scene.render.fps = fps
+scene.render.fps_base = 1.0
+
+if cfg.get("duration") is not None:
+    scene.frame_start = 1
+    scene.frame_end = max(1, int(round(float(cfg["duration"]) * fps)))
+
+# Ensure AgX color management unless the scene explicitly chose something else
+try:
+    if scene.view_settings.view_transform in ("Standard", "Filmic", "AgX"):
+        scene.view_settings.view_transform = "AgX"
+        if scene.view_settings.look in ("None", ""):
+            scene.view_settings.look = "AgX - Medium High Contrast"
+except Exception:
+    pass
+
+# Configure render engine & GPU acceleration
+req_engine = cfg["engine"]
+device_used = "CPU"
+engine_used = "BLENDER_EEVEE"
+
+def setup_cycles():
+    addon_utils.enable("cycles", default_set=False, persistent=False)
+    scene.render.engine = "CYCLES"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    chosen = "CPU"
+    for backend in ("OPTIX", "CUDA", "HIP", "ONEAPI"):
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+            gpu_devs = [d for d in prefs.devices if d.type == backend]
+            if gpu_devs:
+                for d in prefs.devices:
+                    d.use = (d.type == backend)
+                chosen = f"{backend}:{gpu_devs[0].name}"
+                scene.cycles.device = "GPU"
+                break
+        except Exception:
+            continue
+    if chosen == "CPU":
+        scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = True
+    if hasattr(scene.cycles, "denoising_use_gpu"):
+        scene.cycles.denoising_use_gpu = (chosen != "CPU")
+    if chosen.startswith("OPTIX:"):
+        try:
+            scene.cycles.denoiser = "OPTIX"
+        except Exception:
+            pass
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.max_bounces = min(scene.cycles.max_bounces, 6)
+    scene.cycles.diffuse_bounces = min(scene.cycles.diffuse_bounces, 3)
+    scene.cycles.glossy_bounces = min(scene.cycles.glossy_bounces, 3)
+    scene.render.use_persistent_data = True
+    return chosen
+
+if req_engine in ("auto", "cycles"):
+    try:
+        device_used = setup_cycles()
+        engine_used = "CYCLES"
+        if req_engine == "auto" and device_used == "CPU":
+            # Fall back to EEVEE when no GPU is available in auto mode
+            scene.render.engine = "BLENDER_EEVEE"
+            engine_used = "BLENDER_EEVEE"
+            device_used = "EEVEE"
+    except Exception:
+        if req_engine == "cycles":
+            raise
+        scene.render.engine = "BLENDER_EEVEE"
+        engine_used = "BLENDER_EEVEE"
+        device_used = "EEVEE"
+else:
+    scene.render.engine = "BLENDER_EEVEE"
+    engine_used = "BLENDER_EEVEE"
+    device_used = "EEVEE"
+
+alpha = bool(cfg["alpha"])
+scene.render.film_transparent = alpha
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode = "RGBA" if alpha else "RGB"
+scene.render.image_settings.color_depth = "8"
+scene.render.use_file_extension = True
+
+width = int(cfg["width"])
+height = int(cfg["height"])
+mode = cfg["mode"]
+
+samples = cfg.get("samples")
+if samples is None:
+    if mode == "preview":
+        samples = 16
+    elif engine_used == "CYCLES":
+        samples = 48
+    else:
+        samples = 32
+samples = int(samples)
+
+if engine_used == "CYCLES":
+    scene.cycles.samples = samples
+else:
+    if hasattr(scene.eevee, "taa_render_samples"):
+        scene.eevee.taa_render_samples = samples
+
+# Always save full-resolution settings into scene.blend for manual tweaking
+scene.render.resolution_x = width
+scene.render.resolution_y = height
+scene.render.resolution_percentage = 100
+out_dir = Path(cfg["out_dir"])
+blend_path = out_dir / "scene.blend"
+bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
+
+f_start = int(scene.frame_start)
+f_end = int(scene.frame_end)
+preview_nums = []
+
+if mode == "preview":
+    pw = max(320, (width // 2) & ~1)
+    ph = max(180, (height // 2) & ~1)
+    scene.render.resolution_x = pw
+    scene.render.resolution_y = ph
+    n_frames = max(1, int(cfg.get("preview_frames", 5)))
+    if f_end <= f_start or n_frames == 1:
+        preview_nums = [f_start]
+    else:
+        raw = [int(round(f_start + i * (f_end - f_start) / (n_frames - 1))) for i in range(n_frames)]
+        preview_nums = sorted(set(raw))
+    prev_dir = out_dir / "preview"
+    prev_dir.mkdir(parents=True, exist_ok=True)
+    for fn in preview_nums:
+        scene.frame_set(fn)
+        scene.render.filepath = str(prev_dir / f"frame_{fn:04d}.png")
+        bpy.ops.render.render(write_still=True)
+else:
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    scene.render.filepath = str(frames_dir / "frame_")
+    bpy.ops.render.render(animation=True)
+
+meta = {
+    "engine": engine_used,
+    "device": device_used,
+    "samples": samples,
+    "fps": fps,
+    "width": width,
+    "height": height,
+    "alpha": alpha,
+    "frame_start": f_start,
+    "frame_end": f_end,
+    "duration": round((f_end - f_start + 1) / fps, 3),
+    "blend": str(blend_path),
+    "preview_frames": preview_nums,
+}
+(out_dir / ".render_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+'''
+
+
+def has_nvenc() -> bool:
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True, text=True, check=True,
+        )
+        return "h264_nvenc" in res.stdout
+    except Exception:
+        return False
+
+
+def build_contact_sheet(prev_dir: Path, frame_nums: list[int], fps: int, out_jpg: Path, alpha: bool):
+    imgs = [prev_dir / f"frame_{fn:04d}.png" for fn in frame_nums]
+    n = len(imgs)
+    cols = min(n, 3) if n > 3 else n
+    rows = (n + cols - 1) // cols
+
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for p in imgs:
+        cmd += ["-i", str(p)]
+
+    fc = []
+    labels = []
+    for idx, fn in enumerate(frame_nums):
+        t_sec = (fn - frame_nums[0]) / max(1, fps)
+        tag = f"f{fn} ({t_sec:.2f}s)"
+        if alpha:
+            # Composite transparent frames over a dark studio grid so edges and alpha are visible
+            fc.append(
+                f"color=c=0x14161c:s=640x360[bg{idx}];"
+                f"[{idx}:v]scale=640:360:force_original_aspect_ratio=decrease,"
+                f"pad=640:360:(ow-iw)/2:(oh-ih)/2:color=0x00000000[fg{idx}];"
+                f"[bg{idx}][fg{idx}]overlay=0:0,drawbox=x=8:y=8:w=170:h=28:color=black@0.65:t=fill,"
+                f"drawtext=text='{tag}':x=16:y=15:fontsize=16:fontcolor=white[t{idx}]"
+            )
+        else:
+            fc.append(
+                f"[{idx}:v]scale=640:360:force_original_aspect_ratio=decrease,"
+                f"pad=640:360:(ow-iw)/2:(oh-ih)/2:color=0x14161c,"
+                f"drawbox=x=8:y=8:w=170:h=28:color=black@0.65:t=fill,"
+                f"drawtext=text='{tag}':x=16:y=15:fontsize=16:fontcolor=white[t{idx}]"
+            )
+        labels.append(f"[t{idx}]")
+
+    fc.append(f"{''.join(labels)}concat=n={n}:v=1:a=0,tile={cols}x{rows}:padding=8:margin=8:color=0x0b0c10[sheet]")
+    cmd += ["-filter_complex", ";".join(fc), "-map", "[sheet]", "-frames:v", "1", "-q:v", "2", str(out_jpg)]
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # Fallback without drawtext in case FFmpeg lacks libfreetype
+        cmd_fb = ["ffmpeg", "-y", "-v", "error"]
+        for p in imgs:
+            cmd_fb += ["-i", str(p)]
+        fc_fb = []
+        lbl_fb = []
+        for idx in range(n):
+            fc_fb.append(
+                f"color=c=0x14161c:s=640x360[bg{idx}];"
+                f"[{idx}:v]scale=640:360:force_original_aspect_ratio=decrease,"
+                f"pad=640:360:(ow-iw)/2:(oh-ih)/2:color=0x00000000[fg{idx}];"
+                f"[bg{idx}][fg{idx}]overlay=0:0[t{idx}]"
+            )
+            lbl_fb.append(f"[t{idx}]")
+        fc_fb.append(f"{''.join(lbl_fb)}concat=n={n}:v=1:a=0,tile={cols}x{rows}:padding=8:margin=8:color=0x0b0c10[sheet]")
+        cmd_fb += ["-filter_complex", ";".join(fc_fb), "-map", "[sheet]", "-frames:v", "1", "-q:v", "2", str(out_jpg)]
+        subprocess.run(cmd_fb, check=True)
+
+
+def encode_sequence(frames_dir: Path, frame_start: int, fps: int, out_path: Path, alpha: bool, codec: str):
+    pattern = str(frames_dir / "frame_%04d.png")
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-framerate", str(fps),
+        "-start_number", str(frame_start),
+        "-i", pattern,
+    ]
+    if alpha:
+        cmd += ["-c:v", "prores_ks", "-profile:v", "4", "-vendor", "apl0", "-pix_fmt", "yuva444p10le"]
+    elif codec == "prores422":
+        cmd += ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
+    elif codec == "auto" and has_nvenc():
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+
+    cmd.append(str(out_path))
+    subprocess.run(cmd, check=True)
+
+
+def probe_video(path: Path) -> dict:
+    res = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,pix_fmt,r_frame_rate,nb_frames:format=duration",
+            "-of", "json",
+            str(path),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    data = json.loads(res.stdout)
+    stream = (data.get("streams") or [{}])[0]
+    fmt = data.get("format") or {}
+    return {
+        "width": stream.get("width"),
+        "height": stream.get("height"),
+        "pix_fmt": stream.get("pix_fmt"),
+        "r_frame_rate": stream.get("r_frame_rate"),
+        "duration": round(float(fmt.get("duration", 0)), 3),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Headless Blender 3D B-roll preview & render runner")
+    ap.add_argument("--script", required=True, help="Path to Blender Python scene script (scene.py)")
+    ap.add_argument("--out-dir", required=True, help="Output directory for renders, scene.blend, and contact-sheet.jpg")
+    ap.add_argument("--name", default=None, help="Output video basename (defaults to out-dir name)")
+    ap.add_argument("--mode", choices=["preview", "render"], default="preview")
+    ap.add_argument("--engine", choices=["auto", "cycles", "eevee"], default="auto")
+    ap.add_argument("--width", type=int, default=1920)
+    ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--duration", type=float, default=None, help="Override shot duration in seconds")
+    ap.add_argument("--samples", type=int, default=None, help="Override render samples")
+    ap.add_argument("--alpha", action="store_true", help="Render transparent background to ProRes 4444 .mov")
+    ap.add_argument("--codec", choices=["auto", "prores422", "h264"], default="auto")
+    ap.add_argument("--preview-frames", type=int, default=5, help="Number of keyframes in preview contact sheet")
+    ap.add_argument("--keep-frames", action="store_true", help="Keep raw PNG frame sequence after encoding")
+    ap.add_argument("--blender", default="blender", help="Blender executable path")
+
+    argv = sys.argv[1:]
+    if "--" in argv:
+        sep = argv.index("--")
+        own_argv, extra_args = argv[:sep], argv[sep + 1:]
+    else:
+        own_argv, extra_args = argv, []
+
+    args = ap.parse_args(own_argv)
+    script = Path(args.script).resolve()
+    if not script.exists():
+        raise SystemExit(f"Scene script not found: {script}")
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = args.name or out_dir.name
+
+    driver_path = out_dir / ".render_driver.py"
+    meta_path = out_dir / ".render_meta.json"
+    driver_path.write_text(DRIVER_CODE)
+
+    cfg = {
+        "script": str(script),
+        "extra_args": extra_args,
+        "out_dir": str(out_dir),
+        "mode": args.mode,
+        "engine": args.engine,
+        "width": args.width,
+        "height": args.height,
+        "fps": args.fps,
+        "duration": args.duration,
+        "samples": args.samples,
+        "alpha": args.alpha,
+        "preview_frames": args.preview_frames,
+    }
+
+    env = dict(**__import__("os").environ)
+    env["R4LPHIO_BLENDER_CFG"] = json.dumps(cfg)
+
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            [args.blender, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(driver_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stdout[-4000:] + "\n" + proc.stderr[-4000:] + "\n")
+            raise SystemExit(proc.returncode)
+    finally:
+        driver_path.unlink(missing_ok=True)
+
+    meta = json.loads(meta_path.read_text())
+    meta_path.unlink(missing_ok=True)
+
+    if args.mode == "preview":
+        sheet = out_dir / "contact-sheet.jpg"
+        build_contact_sheet(out_dir / "preview", meta["preview_frames"], meta["fps"], sheet, meta["alpha"])
+        dt = time.time() - t0
+        result = {
+            "mode": "preview",
+            "contact_sheet": str(sheet),
+            "blend": meta["blend"],
+            "engine": meta["engine"],
+            "device": meta["device"],
+            "samples": meta["samples"],
+            "preview_frames": meta["preview_frames"],
+            "frame_range": [meta["frame_start"], meta["frame_end"]],
+            "duration": meta["duration"],
+            "render_secs": round(dt, 1),
+        }
+        print(json.dumps(result, indent=2))
+        return
+
+    ext = ".mov" if (args.alpha or args.codec == "prores422") else ".mp4"
+    out_video = out_dir / f"{name}{ext}"
+    frames_dir = out_dir / "frames"
+    encode_sequence(frames_dir, meta["frame_start"], meta["fps"], out_video, args.alpha, args.codec)
+
+    if not args.keep_frames:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+
+    probe = probe_video(out_video)
+    dt = time.time() - t0
+    result = {
+        "mode": "render",
+        "file": str(out_video),
+        "blend": meta["blend"],
+        "engine": meta["engine"],
+        "device": meta["device"],
+        "samples": meta["samples"],
+        "alpha": meta["alpha"],
+        "width": probe["width"],
+        "height": probe["height"],
+        "pix_fmt": probe["pix_fmt"],
+        "fps": meta["fps"],
+        "duration": probe["duration"],
+        "size_mb": round(out_video.stat().st_size / (1024 * 1024), 2),
+        "render_secs": round(dt, 1),
+    }
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
